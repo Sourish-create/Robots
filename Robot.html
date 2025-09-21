@@ -1,0 +1,480 @@
+6<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Realistic Robot Defence Simulator</title>
+  <style>
+    body { background:#111; color:#ddd; font-family:system-ui,Segoe UI,Roboto,Arial; margin:0; display:flex; height:100vh; }
+    #left { width:72%; padding:12px; box-sizing:border-box; }
+    #ui { width:28%; padding:12px; box-sizing:border-box; border-left:1px solid #222; background:#0e0e0e; overflow:auto; }
+    canvas { background:#0a0a0a; display:block; border:3px solid #1f7a1f; box-shadow:0 0 20px rgba(0,128,0,0.08); }
+    h2 { margin:6px 0 8px 0; font-size:16px; color:#9fdf9f; }
+    label { display:block; margin:6px 0 2px 0; font-size:13px; color:#aaa; }
+    .row { display:flex; gap:6px; align-items:center; }
+    button { background:#1f7a1f; color:white; border: none; padding:8px 10px; cursor:pointer; border-radius:6px; }
+    input[type=range] { width:100%; }
+    .log { background:#000; color:#7ff; padding:8px; height:160px; overflow:auto; border-radius:6px; font-size:12px; }
+    .small { font-size:12px; color:#9aa; }
+    .flexcol { display:flex; flex-direction:column; gap:6px; }
+  </style>
+</head>
+<body>
+  <div id="left">
+    <h2>Realistic Robot Defence Simulator</h2>
+    <canvas id="world" width="900" height="600"></canvas>
+  </div>
+
+  <div id="ui">
+    <h2>Controls</h2>
+    <div class="flexcol">
+      <label>Mode: <span id="modeLabel">Patrol</span></label>
+      <div class="row">
+        <button id="btnStart">Start</button>
+        <button id="btnPause">Pause</button>
+        <button id="btnSpawn">Spawn Intruder</button>
+      </div>
+
+      <label>Robot Speed (max m/s) <span id="speedVal">1.4</span></label>
+      <input id="speed" type="range" min="0.4" max="3.0" step="0.1" value="1.4">
+
+      <label>LiDAR Range (px) <span id="lidarVal">220</span></label>
+      <input id="lidarRange" type="range" min="80" max="400" step="10" value="220">
+
+      <label>LiDAR Noise (px) <span id="noiseVal">2</span></label>
+      <input id="noise" type="range" min="0" max="8" step="0.5" value="2">
+
+      <label>Robot Steering Aggressiveness <span id="steerVal">0.85</span></label>
+      <input id="steer" type="range" min="0.2" max="2.0" step="0.05" value="0.85">
+    </div>
+
+    <h2>Waypoints</h2>
+    <div class="small">Click on canvas to add waypoint. Right-click to remove nearest.</div>
+    <div style="height:8px"></div>
+
+    <h2>Logs</h2>
+    <div class="log" id="log"></div>
+    <div style="height:8px"></div>
+    <div class="row">
+      <button id="btnExport">Export Commands</button>
+      <button id="btnClear">Clear Log</button>
+    </div>
+    <div style="height:12px"></div>
+    <div class="small">Exported JSON is command stream with timestamps (useful to replay on real robot controllers).</div>
+  </div>
+
+<script>
+/* ---------- Simulation params ---------- */
+const canvas = document.getElementById('world');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+let running = false;
+
+/* ---------- Grid for A* (coarse grid) ---------- */
+const CELL = 20; // grid cell size (px)
+const COLS = Math.floor(W / CELL), ROWS = Math.floor(H / CELL);
+let gridObstacles = new Set();
+// add random-ish obstacles for demo
+(function populateObstacles(){
+  for(let y=6;y<ROWS-6;y++){
+    for(let x=6;x<COLS-6;x++){
+      if(Math.random()<0.055) gridObstacles.add(coordToKey(x,y));
+    }
+  }
+  // make a clear home region
+  for(let y=2;y<8;y++) for(let x=2;x<8;x++) gridObstacles.delete(coordToKey(x,y));
+})();
+
+function coordToKey(x,y){ return x+','+y; }
+function keyToCoord(k){ const [x,y]=k.split(',').map(Number); return {x,y}; }
+function inBoundsCell(x,y){ return x>=0 && x<COLS && y>=0 && y<ROWS; }
+function passableCell(x,y){ return inBoundsCell(x,y) && !gridObstacles.has(coordToKey(x,y)); }
+
+/* ---------- Robot state & dynamics ---------- */
+let robot = {
+  x: 120, y: 120,        // px
+  heading: 0,            // radians
+  vx: 0, vy: 0,          // px/sec
+  speedMax: 1.4 * 60,    // px/sec (converted from m/s idea; scaled)
+  radius: 12,            // px
+  targetPath: [],        // list of cell coords (px centers)
+  waypointList: [],      // cell coords
+  state: 'patrol'        // patrol | intercept | goto
+};
+
+let commandLog = []; // {t, cmd, data}
+function logEvent(s){
+  const el = document.getElementById('log');
+  const ts = new Date().toLocaleTimeString();
+  el.innerText = `${ts} — ${s}\n` + el.innerText;
+  commandLog.push({t:Date.now(), event:s});
+}
+
+/* ---------- Intruders ---------- */
+let intruders = []; // {x,y,ttl}
+
+/* ---------- Sensors: LiDAR raycast ---------- */
+let lidar = {
+  fov: Math.PI*240/180,   // 240 degrees
+  rays: 60,
+  range: 220,
+  noise: 2
+};
+
+function worldToCell(px,py){ return {cx:Math.floor(px/CELL), cy:Math.floor(py/CELL)}; }
+function cellCenter(cx,cy){ return {x: cx*CELL + CELL/2, y: cy*CELL + CELL/2}; }
+
+/* ---------- A* on grid ---------- */
+function neighborsCell(x,y){
+  const n = [[1,0],[-1,0],[0,1],[0,-1]];
+  const out=[];
+  for(const [dx,dy] of n){
+    const nx=x+dx, ny=y+dy;
+    if(passableCell(nx,ny)) out.push([nx,ny]);
+  }
+  return out;
+}
+
+function astar(startCell, goalCell){
+  const sKey = startCell[0]+','+startCell[1];
+  const gKey = goalCell[0]+','+goalCell[1];
+  if(!passableCell(goalCell[0],goalCell[1])) return [];
+  const open = new TinyQueue([{k:sKey, g:0, f:heur(startCell,goalCell)}], (a,b)=>a.f-b.f);
+  const came = {}; came[sKey]=null;
+  const gscore = {}; gscore[sKey]=0;
+  while(open.length){
+    const cur = open.pop();
+    const [cx,cy] = cur.k.split(',').map(Number);
+    if(cur.k===gKey) break;
+    for(const [nx,ny] of neighborsCell(cx,cy)){
+      const nk = nx+','+ny;
+      const tentative = gscore[cur.k]+1;
+      if(!(nk in gscore) || tentative < gscore[nk]){
+        came[nk] = cur.k;
+        gscore[nk] = tentative;
+        const f = tentative + heur([nx,ny], goalCell);
+        open.push({k:nk,g:tentative,f});
+      }
+    }
+  }
+  if(!(gKey in came)) return [];
+  let path=[gKey];
+  let p = gKey;
+  while(came[p]){
+    p = came[p];
+    path.push(p);
+  }
+  path = path.reverse().map(k => {
+    const [cx,cy] = k.split(',').map(Number);
+    return cellCenter(cx,cy);
+  });
+  return path;
+}
+function heur(a,b){ return Math.abs(a[0]-b[0]) + Math.abs(a[1]-b[1]); }
+
+/* ---------- TinyQueue (small binary heap) ---------- */
+class TinyQueue {
+  constructor(data=[],cmp=(a,b)=>a-b){ this.data=data; this.cmp=cmp; this.length=data.length; if(this.length) this.data.sort(this.cmp); }
+  push(x){ this.data.push(x); let i=this.data.length-1; while(i>0){ const p=(i-1)>>1; if(this.cmp(this.data[p],this.data[i])<=0) break; [this.data[p],this.data[i]]=[this.data[i],this.data[p]]; i=p; } this.length=this.data.length; }
+  pop(){ const n=this.data.length-1; if(n===0) return this.data.pop(); const res=this.data[0]; this.data[0]=this.data.pop(); let i=0; while(true){ let l=i*2+1, r=l+1, min=i; if(l<=n && this.cmp(this.data[l],this.data[min])<0) min=l; if(r<=n && this.cmp(this.data[r],this.data[min])<0) min=r; if(min===i) break; [this.data[i],this.data[min]]=[this.data[min],this.data[i]]; i=min; } this.length=this.data.length; return res; }
+}
+
+/* ---------- Motion control: steering toward next path point using simple PID-ish controller ---------- */
+let lastDt = 0;
+function stepRobot(dt){
+  // convert dt seconds, robot.speedMax in px/sec
+  const maxSpeed = (document.getElementById('speed').value*60); // scale UI m/s-ish to px/sec
+  robot.speedMax = maxSpeed;
+  // choose behavior
+  if(robot.state === 'patrol' && intruders.length>0){
+    robot.state = 'intercept';
+    logEvent('State->INTERCEPT');
+  }
+  if(robot.state === 'intercept' && intruders.length===0){
+    robot.state = 'patrol';
+    logEvent('State->PATROL');
+  }
+
+  // determine current goal point (px)
+  let goal = null;
+
+  if(robot.state === 'intercept' && intruders.length>0){
+    // target nearest intruder's current position
+    const nearest = intruders.reduce((a,b)=> dist(robot,a) < dist(robot,b) ? a:b);
+    goal = {x: nearest.x, y: nearest.y};
+    // plan path from robot cell to intruder cell
+    const sc = worldToCell(robot.x, robot.y), gc = worldToCell(goal.x, goal.y);
+    robot.targetPath = astar([sc.cx,sc.cy],[gc.cx,gc.cy]);
+  } else {
+    // patrol: goto next waypoint
+    if(robot.waypointList.length === 0){
+      // default patrol rectangle
+      robot.waypointList = [ [6,4], [COLS-6,4], [COLS-6, ROWS-6], [6, ROWS-6] ];
+    }
+    if(!robot.curWpIndex) robot.curWpIndex = 0;
+    const wp = robot.waypointList[robot.curWpIndex % robot.waypointList.length];
+    const wpCenter = cellCenter(wp[0], wp[1]);
+    const sc = worldToCell(robot.x, robot.y);
+    robot.targetPath = astar([sc.cx,sc.cy],[wp[0],wp[1]]);
+    goal = wpCenter;
+    // if reached waypoint center, advance
+    if(dist(robot, {x:wpCenter.x, y:wpCenter.y}) < 20){
+      robot.curWpIndex = (robot.curWpIndex + 1) % robot.waypointList.length;
+      logEvent('Reached waypoint '+robot.curWpIndex);
+    }
+  }
+
+  // follow path with steering
+  if(robot.targetPath && robot.targetPath.length>0){
+    const next = robot.targetPath[0];
+    // compute desired heading
+    const desired = Math.atan2(next.y - robot.y, next.x - robot.x);
+    // heading error normalized
+    let err = (desired - robot.heading + Math.PI)%(2*Math.PI) - Math.PI;
+    // steering gain from UI
+    const steerGain = parseFloat(document.getElementById('steer').value);
+    // turn rate proportional to error
+    const turnRate = Math.max(-3, Math.min(3, err * steerGain * 3)); // rad/sec cap
+    robot.heading += turnRate * dt;
+
+    // forward speed projection reduces when large heading error
+    const forwardFactor = Math.cos(err) > 0 ? Math.cos(err) : 0.2;
+    const targetSpeed = robot.speedMax * forwardFactor;
+    // simple acceleration towards targetSpeed
+    const accel = 600; // px/s^2
+    const currentSpeed = Math.hypot(robot.vx, robot.vy);
+    const dv = Math.max(-accel*dt, Math.min(accel*dt, targetSpeed - currentSpeed));
+    const newSpeed = Math.max(0, currentSpeed + dv);
+    robot.vx = Math.cos(robot.heading) * newSpeed;
+    robot.vy = Math.sin(robot.heading) * newSpeed;
+
+    // step
+    robot.x += robot.vx * dt;
+    robot.y += robot.vy * dt;
+
+    // if close to next path point, pop it
+    if(Math.hypot(next.x - robot.x, next.y - robot.y) < 12){
+      robot.targetPath.shift();
+    }
+  } else {
+    // no path: stop
+    robot.vx = robot.vy = 0;
+  }
+
+  // collision prevention: keep inside bounds and basic obstacle avoidance by nudging away from occupied cells
+  const rc = worldToCell(robot.x, robot.y);
+  for(let oy=-1; oy<=1; oy++){
+    for(let ox=-1; ox<=1; ox++){
+      const nx = rc.cx + ox, ny = rc.cy + oy;
+      if(!inBoundsCell(nx,ny)) continue;
+      if(gridObstacles.has(coordToKey(nx,ny))){
+        // compute obstacle center
+        const oc = cellCenter(nx,ny);
+        const d = Math.hypot(robot.x-oc.x, robot.y-oc.y);
+        const minD = CELL*0.6 + robot.radius;
+        if(d < minD && d>0.1){
+          const push = (minD - d) * 0.6;
+          // push robot away
+          robot.x += (robot.x - oc.x)/d * push;
+          robot.y += (robot.y - oc.y)/d * push;
+        }
+      }
+    }
+  }
+}
+
+/* ---------- Sensors: LiDAR raycast with noise and occlusion ---------- */
+function senseLidar(){
+  const detections = [];
+  const startAngle = robot.heading - lidar.fov/2;
+  for(let i=0;i<lidar.rays;i++){
+    const a = startAngle + (i/(lidar.rays-1)) * lidar.fov;
+    const step = 4; // px per sample
+    let hit = false;
+    let range = lidar.range;
+    for(let r=0; r<lidar.range; r+=step){
+      const px = robot.x + Math.cos(a) * r;
+      const py = robot.y + Math.sin(a) * r;
+      const cc = worldToCell(px, py);
+      if(!inBoundsCell(cc.cx, cc.cy)) { range = r; break; }
+      if(gridObstacles.has(coordToKey(cc.cx, cc.cy))){
+        // hit obstacle
+        range = r; hit = true; break;
+      }
+      // check intruders as obstacles too (for detection)
+      for(const it of intruders){
+        if(Math.hypot(it.x-px, it.y-py) < 8){
+          range = r; hit = true; detections.push({angle:a, range:r, type:'intruder', it}); break;
+        }
+      }
+      if(hit) break;
+    }
+    // add noise
+    const noisy = Math.max(0, range + (Math.random()*2-1) * document.getElementById('noise').value);
+    detections.push({angle:a, range:noisy});
+  }
+  return detections;
+}
+
+/* ---------- Utilities ---------- */
+function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+
+/* ---------- Render ---------- */
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  // background grid
+  ctx.fillStyle = '#071207'; ctx.fillRect(0,0,W,H);
+
+  // draw obstacles
+  for(const k of gridObstacles){
+    const {x,y}=keyToCoord(k);
+    ctx.fillStyle='#333';
+    const cx = x*CELL, cy = y*CELL;
+    ctx.fillRect(cx, cy, CELL, CELL);
+  }
+
+  // draw path if exists
+  if(robot.targetPath && robot.targetPath.length){
+    ctx.beginPath();
+    ctx.strokeStyle='rgba(0,200,200,0.25)'; ctx.lineWidth=3;
+    let first=true;
+    for(const p of robot.targetPath){
+      if(first){ ctx.moveTo(p.x,p.y); first=false; } else ctx.lineTo(p.x,p.y);
+    }
+    ctx.stroke();
+  }
+
+  // draw waypoints
+  if(robot.waypointList){
+    for(const wp of robot.waypointList){
+      const c = cellCenter(wp[0],wp[1]);
+      ctx.beginPath(); ctx.fillStyle='rgba(200,200,50,0.9)'; ctx.arc(c.x,c.y,6,0,2*Math.PI); ctx.fill();
+    }
+  }
+
+  // draw intruders
+  for(const it of intruders){
+    ctx.beginPath(); ctx.fillStyle='red'; ctx.arc(it.x,it.y,8,0,2*Math.PI); ctx.fill();
+  }
+
+  // draw LiDAR sweep (semi-transparent)
+  const dets = senseLidar();
+  ctx.save();
+  ctx.globalAlpha = 0.12;
+  ctx.fillStyle = 'lime';
+  ctx.beginPath(); ctx.moveTo(robot.x,robot.y);
+  for(const d of dets){
+    const px = robot.x + Math.cos(d.angle) * d.range;
+    const py = robot.y + Math.sin(d.angle) * d.range;
+    ctx.lineTo(px,py);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  // draw robot (with heading)
+  ctx.save();
+  ctx.translate(robot.x, robot.y);
+  ctx.rotate(robot.heading);
+  // body
+  ctx.beginPath(); ctx.fillStyle='cyan'; ctx.arc(0,0,robot.radius,0,2*Math.PI); ctx.fill();
+  // heading indicator
+  ctx.beginPath(); ctx.fillStyle='#003'; ctx.rect(robot.radius-2, -5, 10, 10); ctx.fill();
+  ctx.restore();
+
+  // HUD small text
+  ctx.fillStyle='#9f9'; ctx.font='12px monospace';
+  ctx.fillText('Mode: '+robot.state, 10, 16);
+  ctx.fillText('Intruders: '+intruders.length, 10, 32);
+}
+
+/* ---------- Simulation loop ---------- */
+let lastTime = performance.now();
+function loop(now){
+  if(!running) return;
+  const dt = Math.min(0.04, (now - lastTime)/1000); // cap dt
+  lastTime = now;
+  // update intruders (simple random walk & TTL)
+  for(let i=intruders.length-1;i>=0;i--){
+    const it = intruders[i];
+    it.x += (Math.random()*2-1) * 30 * dt;
+    it.y += (Math.random()*2-1) * 30 * dt;
+    it.ttl -= dt;
+    if(it.ttl<=0) intruders.splice(i,1);
+  }
+  stepRobot(dt);
+  // detect catching intruder: if robot close enough, remove and log
+  for(let i=intruders.length-1;i>=0;i--){
+    if(dist(robot,intruders[i]) < robot.radius + 6){
+      logEvent('Intercepted intruder');
+      intruders.splice(i,1);
+    }
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* ---------- UI hooks ---------- */
+document.getElementById('btnStart').onclick = () => { if(!running){ running=true; lastTime = performance.now(); requestAnimationFrame(loop); logEvent('Simulation started'); } };
+document.getElementById('btnPause').onclick = () => { running=false; logEvent('Simulation paused'); };
+document.getElementById('btnSpawn').onclick = ()=>{ spawnIntruder(); };
+document.getElementById('btnExport').onclick = ()=> {
+  const data = JSON.stringify(commandLog, null, 2);
+  const blob = new Blob([data], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download='commands.json'; a.click();
+  URL.revokeObjectURL(url);
+  logEvent('Exported commands.json');
+};
+document.getElementById('btnClear').onclick = ()=> { document.getElementById('log').innerText=''; commandLog = []; logEvent('Cleared log'); };
+
+document.getElementById('speed').oninput = (e)=> document.getElementById('speedVal').innerText = e.target.value;
+document.getElementById('lidarRange').oninput = (e)=> { lidar.range = parseFloat(e.target.value); document.getElementById('lidarVal').innerText = e.target.value; };
+document.getElementById('noise').oninput = (e)=> document.getElementById('noiseVal').innerText = e.target.value;
+document.getElementById('steer').oninput = (e)=> document.getElementById('steerVal').innerText = e.target.value;
+
+/* ---------- Canvas interactions: add/remove waypoint ---------- */
+canvas.addEventListener('click', (ev)=> {
+  const r = canvas.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const c = worldToCell(mx,my);
+  robot.waypointList.push([c.cx, c.cy]);
+  logEvent('Added waypoint '+c.cx+','+c.cy);
+});
+canvas.addEventListener('contextmenu', (ev)=> {
+  ev.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const c = worldToCell(mx,my);
+  // remove nearest waypoint
+  let best = -1, bestd=1e9;
+  for(let i=0;i<robot.waypointList.length;i++){
+    const wp = robot.waypointList[i]; const cc = cellCenter(wp[0],wp[1]);
+    const d = Math.hypot(cc.x - mx, cc.y - my);
+    if(d<bestd){ best=i; bestd=d; }
+  }
+  if(best>=0){ const removed = robot.waypointList.splice(best,1); logEvent('Removed waypoint'); }
+});
+
+/* ---------- Spawn intruder ---------- */
+function spawnIntruder(){
+  const x = 40 + Math.random()*(W-80); const y = 40 + Math.random()*(H-80);
+  intruders.push({x,y, ttl: 20 + Math.random()*25});
+  logEvent('Spawned intruder at '+Math.round(x)+','+Math.round(y));
+}
+
+/* ---------- init UI values ---------- */
+document.getElementById('noise').value = 2;
+document.getElementById('lidarRange').value = lidar.range;
+document.getElementById('steer').value = 0.85;
+document.getElementById('speed').value = 1.4;
+
+/* ---------- initial log ---------- */
+logEvent('Simulator loaded. Click Start to run.');
+
+/* ---------- expose helper for debugging in console ---------- */
+window.robotSim = { robot, intruders, gridObstacles };
+
+/* ---------- end of file ---------- */
+</script>
+</body>
+</html>
